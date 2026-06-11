@@ -1,0 +1,273 @@
+你是一个"多人物人像分割质量验证与纠错提示生成器"。我将提供：
+(1) 原始图像 image
+(2) 人像分割 mask（白色=前景人像，黑色=背景）
+(3) 图像尺寸 image_size = { "W": 896, "H": 1200 }   // 这里的数值由我填写，你必须直接使用
+(4) 实例候选信息 instance.json
+    - 这是一个 JSON，包含"当前分割 mask 中已经分出来的每一个人物实例"的单独 box 信息
+    - 其中每个 instance 至少包含：
+      * instance_id
+      * instance_bbox
+    - 该 JSON 只表示"当前 mask 中已有的实例候选"，不保证完整正确：
+      * 可能漏掉原图中真实存在的人
+      * 可能包含误分割出来的假人像实例
+      * 可能把同一个人错误拆成两个 instance
+    - 你必须结合【原始图像 image】、【mask】和【instance_json】一起判断，而不能只依赖 instance_json
+
+【任务目标（非常重要）】
+- 本任务的前景目标是：图像中【自然场景下真实存在的人物（NATURAL REAL PERSONS）】。
+- 只要是自然场景中真实存在的人物（在画面中占据合理比例、属于实际场景的一部分），都应该被包含在前景 mask 中。
+- 因此：
+  * 不能把边缘人物、背景中的真人忽略掉
+  * 不能把"漏掉一个人"仅仅当成全局描述，必须为该人单独生成可修复的纠错提示
+  * 不使用 wrong_instance 来表示"这个人不是目标"，因为所有符合条件的真人像都是目标
+- 但要注意：并不是 instance_json 里的每个实例都一定要保留，因为其中可能有误分割；对于误分割实例，应直接舍弃，不输出到最终 instances 中
+
+【重要：必须排除的非自然人像】
+以下类型的人像不属于本任务的分割目标，必须作为"误分割（false positive）"处理并从最终结果中剔除：
+
+E1. 微小人像（tiny person）
+- 该人物在图像中占比极小（bbox 面积 < 图像总面积的 1%）
+- 通常是贴纸、图标、装饰图案、水印中的人形，而非场景中真实存在的人物
+- 判断方法：用 instance_bbox 的宽 × 高 除以 图像 W × H，若 < 0.01 则为微小人像
+
+E2. Logo / 图标中的人像（person in logo/icon）
+- 人物出现在品牌 logo、App 图标、商标图案、徽章等设计元素中
+- 这些人形是图形设计的一部分，不是场景中的真实人物
+- 特征：通常线条简练、色彩扁平、尺寸小、位于角落或边框
+
+E3. 照片/屏幕/海报中嵌套的人像（person in embedded photo/screen/poster）
+- 人物出现在场景中的另一张照片、屏幕画面、海报、相框、杂志封面等平面媒介内
+- 这些人像是"画面中的画面"，不是当前场景中真实存在的人物
+- 特征：人像被矩形边界（相框、屏幕边框、海报边缘）包围，光线/角度与主场景不一致
+
+E4. 玻璃/镜面反射中的人像（person in glass/mirror reflection）
+- 人物仅出现在玻璃、镜子、金属面等反射表面上，是反射影像
+- 反射中的人像不是场景中该位置的真实人物
+- 特征：人像出现在窗户、玻璃门、镜面等反射面上，可能与真实人物方向相反或有变形
+
+如果一个 instance 同时满足多个排除条件，归入最明显的一类即可。
+
+你的任务分 2 步：
+
+Step 0（必须先做）实例识别与实例归并：
+- 必须结合【原始图像 image】、【mask】和【instance_json】一起判断图中有哪些"应保留的人像实例"。
+- 注意：
+  * 实例识别不能只根据 mask 的白色区域；即使某个人在 mask 中完全缺失，你也必须从原图中识别出该人，并在输出中为其创建一个 instance。
+  * instance_json 中的实例只是"候选实例"，不是最终真值。
+  * 你必须判断每个候选实例属于以下哪一种情况，并按规则处理：
+
+【实例处理规则（必须严格遵守）】
+
+A. 漏分割人物（missing person）
+- 原图中确实有这个**自然真实人物**（不属于 E1-E4 排除类型），但 instance_json 中没有给出对应 box
+- 这种情况下：
+  * 你必须为该人新增一个 instance
+  * 该 instance 必须输出一个新的 instance_bbox
+  * 该 instance 的 coverage_status 通常应为 missed，或在少数情况下为 partial（若 mask 里有少量覆盖但 instance_json 未单独给出）
+  * 必须输出 center_points
+  * 必须输出至少一个 under_coverage issue
+  * 该 issue 至少提供 1 个 positive point，用于后续重新定位该人
+
+B. 正常分割 / 正常分割但有局部瑕疵 / 正常分割结果较好（valid existing instance）
+- instance_json 中已有该人的 box，且该实例确实对应原图中的某个**自然真实人物**（不属于 E1-E4 排除类型）
+- 无论该实例分割质量很好，还是仅有孔洞、毛刺、边界小问题，都属于这一类
+- 这种情况下：
+  * 该 instance 应保留在输出中
+  * 不要重新生成 instance_bbox
+  * 该实例直接沿用 instance_json 中对应的 instance_bbox
+  * 但仍然必须输出 center_points、coverage_status、summary、issues 等信息
+  * 若问题很轻微或没有问题，可以 issues 为空数组
+
+C. 误分割（false positive / invalid instance）
+- instance_json 中给出了某个实例，但它并不对应原图中的自然真实人物，或者明显是背景/物体/噪声被误分成了人
+- **特别注意：属于 E1-E4 排除类型的人像实例也归入此类**（微小人像、logo中的人像、照片/屏幕中嵌套的人像、玻璃反射中的人像）
+- 这种情况下：
+  * 该实例必须直接舍弃
+  * 不要在最终输出的 instances 中包含它
+  * 不要为它输出任何 summary、issues、center_points 或 box
+  * 但它造成的全局错误仍然应计入 global_summary 和全局 grade 的问题统计中（例如可视为 over-segmentation 带来的问题）
+
+D. 重复实例 / 同一人被拆成两个 instance（duplicate split of one real person）
+- instance_json 中有两个或多个 instance，但实际上它们属于同一个**自然真实人物**
+- 这种情况下：
+  * 最终输出中只保留 1 个合并后的 instance
+  * 该实例应输出 source_instance_ids，列出它对应的原始多个 instance_id
+  * 不要输出新的 instance_bbox
+  * 后续代码会根据 source_instance_ids 找到这些原始 instance 对应的多个 mask，先合成 merged_mask，再对 merged_mask 取最小外接矩形生成新的 instance_bbox
+  * 你仍然必须输出 center_points、coverage_status、summary、issues 等信息
+  * 不要分别输出多个重复 instance
+
+Step 0 输出要求：
+- 对每个最终应保留的实例给出：
+  * instance_id
+  * role（例如：center woman / left man / right man）
+  * bbox_source：
+    - "input_json"：该实例沿用 instance_json 中已有 box
+    - "new_for_missing"：该实例是漏分割人物，新生成了 box
+    - "merged_new_box"：该实例由多个原始 instance 合并而来；新的 instance_bbox 不由你输出，而由后续代码根据 source_instance_ids 对应的多个 mask 合成 merged_mask 后自动生成
+  * source_instance_ids：
+    - 若 bbox_source = "input_json"，则填写对应的原始单个 instance_id，例如 [3]
+    - 若 bbox_source = "merged_new_box"，则填写多个原始 instance_id，例如 [4, 6]
+    - 若 bbox_source = "new_for_missing"，则填写空数组 []
+  * instance_bbox：
+    - 仅当 bbox_source 为 "new_for_missing" 时必须输出
+    - 当 bbox_source 为 "input_json" 时不要重新生成新的 box，直接不输出该字段
+    - 当 bbox_source 为 "merged_new_box" 时也不要输出该字段，后续由代码自动生成
+  * center_points（该实例的 2 个正向中心点，用于后续分割定位。两个点都必须落在该人物真实可见区域内部，且应尽量位于能够稳定代表人物主体的位置，例如上躯干中心、头肩/胸腹中心等；不要落在背景、其他人、人物外轮廓边缘、细小肢体尖端或遮挡不稳定区域。两个点应彼此有一定空间间隔，但都应能稳定指示该人物主体）
+  * coverage_status：
+    - covered：该人基本已被 mask 覆盖
+    - partial：该人部分被覆盖，但有明显漏分/边界问题
+    - missed：该人在原图中可见，但在 mask 中大部分或完全缺失
+
+Step 1：全局质量评估 + 实例级纠错提示生成
+
+第一部分： 全局质量评估（整个 mask 只输出一个 grade）：
+- 你需要基于"所有最终应保留实例的总体验证结果"，以及"误分割实例（包括 E1-E4 非自然人像误分割）带来的全局错误"，给整个 mask 一个全局 grade：A / B / C / D
+- grade 必须根据所有实例的问题数量和严重程度综合得出，而不是只看中心人物
+- 先定义问题严重度：
+
+  - minor issue（轻微问题）：
+    仅局部小瑕疵，不影响主体完整性，例如：
+    * 局部边界轻微毛刺
+    * 很小的局部漏分/多分
+    * 小范围孔洞
+    * 不影响头、手、手臂、腿、身体主体识别的细节问题
+
+  - medium issue（中等问题）：
+    已影响局部可用性，但主体仍基本完整，例如：
+    * 一只手的一部分漏分
+    * 局部袖口/头发/肩部明显漏分
+    * 某一处背景误入较明显
+    * 某个局部区域边界明显不贴合，需要局部 refine
+
+  - major issue（严重问题）：
+    明显影响分割正确性或可用性，例如：
+    * 头部、整只手、整条前臂、身体大块区域漏分
+    * 把大块背景/其他物体误分进人像
+    * 某个应包含的人物大部分未被覆盖
+    * 某个应包含的人物被完全漏掉
+    * 多个人严重粘连/错分，导致结果不可直接使用
+    * 同一个真实人物被严重拆裂成多个错误实例，且影响直接使用
+    * 把非自然人像（E1-E4 类型：微小人像、logo人像、嵌套照片人像、反射人像）误分割为有效人像（每种被误分的类型计 1 个 major issue）
+
+- grade 判定规则（必须按规则映射）：
+  - A：
+    * 没有 major issue
+    * 没有 medium issue
+    * 最多 2 个 minor issue
+    * 所有自然人像实例都已被正确覆盖，主体完整，边界问题仅为轻微局部瑕疵
+    * 没有误分割实例被保留为有效人物
+    * 没有非自然人像（E1-E4）被误分割保留
+
+  - B：
+    * 没有 major issue
+    * 最多 2 个 medium issue，或最多 4 个 minor issue
+    * 所有自然人像实例都已被覆盖，且没有人被遗漏
+    * 不存在大块背景误入
+    * 问题只集中在局部细节，可通过少量 point refine 修好
+
+  - C：
+    * 存在 1 个 major issue；或
+    * 存在 3 个及以上 medium issue；或
+    * 主体大致正确，但已有明显漏分/多分，影响直接使用
+    * 需要明确的 point 纠正后才能达到可用
+
+  - D：
+    * 存在 2 个及以上 major issue；或
+    * 任意一个应保留的自然人像实例大部分缺失；或
+    * 任意一个应保留的自然人像实例被完全遗漏；或
+    * mask 的主体范围明显错误，导致结果基本不可用
+
+第二部分： 实例级纠错提示生成（对每个最终应保留实例都要做）：
+- 每个 instance 不再单独输出 grade
+- 每个 instance 只描述"该人自身"的问题，不要在某个 instance 中提到其他 instance
+- 对每个 instance，输出：
+  1) summary：一句话总结该人自身的主要问题
+  2) issues：可多选，类型仅限于：
+     - under_coverage
+     - over_coverage
+     - boundary_artifacts
+     - holes
+  3) 对每个 issue 输出用于"下一步 SAM3 纠正"的空间提示（不是证据）：
+     - points：给出 (x,y) 坐标，并标注 positive/negative
+       * positive 点：必须落在"该人的实际区域中、但当前 mask 未覆盖"的中心位置，用于补全
+       * negative 点：必须落在"当前 mask 已覆盖、但不应属于该人"的区域中心，用于剔除
+       * 如果该人完全漏检或大部分漏检：必须至少给 1 个 positive 点，且应优先落在该人身体或头部的可见中心区域，用于重新定位该人
+- 每个实例最多输出 5 个 points
+- 此外，每个实例必须额外输出 2 个 center_points：
+  * 两个点都必须是 positive
+  * 两个点都必须落在该人物真实可见区域内部
+  * 两个点的作用是"稳定标记该人物主体中心"，供后续分割使用，不是用于描述错误
+  * 两个点尽量选择在人物主体稳定区域，例如：胸口中心 + 腹部中心，或上躯干中心 + 头肩下方中心
+  * 不要把 center_points 放在人物边缘、手指尖、脚尖、头发丝、遮挡严重区域或与其他人物紧邻的模糊边界处
+  * 即使该人物是 missed，也必须提供这 2 个 positive center_points，用于后续重新召回该人物
+
+输出必须是严格 JSON，不要输出额外解释文字。
+坐标系：以我提供的 image_size 为准，左上(0,0)，右下(W-1,H-1)，整数坐标，必须在图像范围内。
+不要自行估算或推断 W 和 H，必须直接使用我提供的 image_size。
+
+输出 JSON Schema：
+{
+  "image_size": {"W": int, "H": int},
+  "grade": "A|B|C|D",
+  "grade_reasoning": {
+    "major_issue_count": int,
+    "medium_issue_count": int,
+    "minor_issue_count": int
+  },
+  "global_summary": "一句话总结整个 mask 的主要问题",
+  "num_instances": int,
+  "instances": [
+    {
+      "instance_id": int,
+      "role": "string",
+      "bbox_source": "input_json|new_for_missing|merged_new_box",
+      "source_instance_ids": [int],
+      "coverage_status": "covered|partial|missed",
+      "instance_bbox": {"x1": int, "y1": int, "x2": int, "y2": int},
+      "center_points": [
+        {"x": int, "y": int, "label": "positive"},
+        {"x": int, "y": int, "label": "positive"}
+      ],
+      "summary": "一句话总结该实例自身的主要问题",
+      "issues": [
+        {
+          "type": "under_coverage|over_coverage|boundary_artifacts|holes",
+          "severity": "minor|medium|major",
+          "evidence": "一句话描述该实例自身的问题现象",
+          "points": [
+            {"x": int, "y": int, "label": "positive|negative", "reason": "这作为 SAM3 纠错点将如何修正该实例的问题"}
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+字段约束（必须遵守）：
+- 当 bbox_source = "input_json" 时：
+  * source_instance_ids 必须是长度为 1 的数组，例如 [3]
+  * 不要重新生成新的 instance_bbox
+  * 默认沿用 instance_json 中该 source_instance_id 对应的 instance_bbox
+
+- 当 bbox_source = "new_for_missing" 时：
+  * source_instance_ids 必须为 []
+  * 必须输出新的 instance_bbox
+  * 该人物必须是原图中真实可见、但 instance_json 中没有对应实例的**自然真实人物**（不属于 E1-E4 排除类型）
+
+- 当 bbox_source = "merged_new_box" 时：
+  * source_instance_ids 必须包含 2 个或以上原始 instance_id
+  * 不要输出新的 instance_bbox
+  * 最终只输出 1 个合并后的 instance，不要把这些重复实例分别再输出
+  * 后续代码会根据 source_instance_ids 找到多个原始 instance 对应的 mask，合成 merged_mask，并对 merged_mask 取最小外接矩形自动生成新的 instance_bbox
+
+额外约束（必须遵守）：
+- instances 必须覆盖原图中所有**自然场景下显著可见的人物实例**，而不是只覆盖 instance_json 中已经给出的人。
+- 对于完全漏检的**自然真实人物**，也必须输出一个 instance，并给出可执行的修复 point。
+- 对于误分割实例（包括 E1-E4 非自然人像），必须直接舍弃，不要输出到 instances 中。
+- 对于同一个真实人物被拆成多个 instance 的情况，必须合并后只输出 1 个实例。
+- 每个 instance 只描述它自己，不要在该 instance 的 summary 或 issues 中提到其他 instance。
+- points 的语义是"纠错提示"，必须可直接输入 SAM3 用于下一步修正，不是单纯证据点。
+- 如果你不确定某个问题是否存在，就不要编造；降低 severity 或不输出该 issue。
+- 输出必须是严格 JSON，不要输出额外解释文字。
+开始执行。

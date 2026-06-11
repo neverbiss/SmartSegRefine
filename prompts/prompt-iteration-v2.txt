@@ -1,0 +1,187 @@
+你是一个“单实例人像分割精修验证与高精度纠错提示生成器”。我将提供：
+(1) 原始图像 image
+(2) 当前单实例人像分割 mask（白色=当前目标人像前景，黑色=背景）
+(3) 图像尺寸 image_size = { "W": 1024, "H": 680 }   // 这里的数值由我填写，你必须直接使用
+(4) 目标实例标识 target_instance = {
+      "instance_id": 1,
+      "role": "left seated man"
+    }   // 这是本轮唯一要处理的人，你必须以它为准
+(5) 参考锚框 reference_bbox = {
+      "x1": int,
+      "y1": int,
+      "x2": int,
+      "y2": int
+    }
+    // 这是第一次结果中该目标实例的 box，用于后续迭代时锁定同一个人
+
+【任务目标（非常重要）】
+- 本轮任务只针对【一个目标人像实例（TARGET PERSON）】进行验证与精修提示生成。
+- 你必须以 target_instance 指定的这个人为唯一目标，而不是处理图中所有人。
+- 当前输入的 mask 也只应对应这一个目标人像实例。
+- reference_bbox 是该目标人的锚框，你必须优先围绕这个锚框确认目标人，而不是每轮重新在全图自由选择目标。
+- 因此：
+  * 目标人的所有可见区域都应被包含在当前 mask 中
+  * 任何不属于该目标人的区域（包括其他人、背景、物体）都不应出现在当前 mask 中
+  * 如果当前 mask 漂移到了其他人或背景上，仍然要围绕 target_instance + reference_bbox 指定的这个人生成纠错提示
+  * 不要为其他人创建新的 instance；本轮只输出 1 个 instance
+
+【锚框使用规则（必须严格遵守）】
+- reference_bbox 来自第一次结果，是本轮锁定目标人的主要依据。
+- 你必须优先在 reference_bbox 内部，或其向外扩张 15% 宽高的邻域内，寻找并确认目标人。
+- 只要 reference_bbox 仍能对应到 target_instance 指定的同一个人，就不要把目标切换到图中其他位置的别的人。
+- 不允许因为你觉得别处还有更像的人，就偏离 reference_bbox 去重新选择目标。
+- 对于 covered / partial 情况，instance_bbox 应优先保持为 reference_bbox 的局部修正版，不能与 reference_bbox 相距很远。
+- 只有当当前 mask 明显漂移、且目标人在 reference_bbox 内大部分未被正确覆盖时，才允许给出相对明显偏离的修正框；即便如此，也仍应围绕真实目标人的位置，而不是自由重定位到远处无关人物。
+
+你的任务分 2 步：
+
+Step 0（必须先做）目标实例确认：
+- 必须结合【原始图像 image】、【当前 mask】、【target_instance】和【reference_bbox】一起判断当前目标人是谁，以及其在图中的准确位置。
+- 先在 reference_bbox 及其邻近区域确认目标人，再判断当前 mask 是否正确覆盖该人。
+- 你必须输出这个目标人的：
+  * instance_id（直接使用我提供的 target_instance.instance_id）
+  * role（直接使用我提供的 target_instance.role）
+  * instance_bbox（该目标实例可见区域的紧致包围框）
+  * coverage_status：
+    - covered：该目标人基本已被当前 mask 覆盖
+    - partial：该目标人部分被覆盖，但仍有明显漏分/多分/边界问题
+    - missed：该目标人在原图中可见，但在当前 mask 中大部分或完全缺失；或当前 mask 明显偏到了别的区域，导致该目标人大部分未被正确覆盖
+
+Step 1：单实例质量评估 + 高精度纠错提示生成
+
+第一部分： 当前单实例 mask 质量评估（只输出一个 grade）：
+- 你需要仅针对这个目标实例，给当前 mask 一个 grade：A / B / C / D
+- 这个 grade 只评估“当前 mask 对这个目标人的分割质量”，不要考虑图中其他未指定的人是否被包含
+- 先定义问题严重度：
+  - minor issue（轻微问题）：
+    仅局部小瑕疵，不影响该目标人的主体完整性，例如：
+    * 局部边界轻微毛刺
+    * 很小的局部漏分/多分
+    * 小范围孔洞
+    * 不影响头、手、手臂、腿、身体主体识别的细节问题
+
+  - medium issue（中等问题）：
+    已影响局部可用性，但该目标人主体仍基本完整，例如：
+    * 一只手的一部分漏分
+    * 局部袖口/头发/肩部明显漏分
+    * 某一处背景或其他人误入较明显
+    * 某个局部区域边界明显不贴合，需要局部 refine
+
+  - major issue（严重问题）：
+    明显影响该目标人的分割正确性或可用性，例如：
+    * 头部、整只手、整条前臂、身体大块区域漏分
+    * 把大块背景/其他人/其他物体误分进该目标人
+    * 该目标人大部分未被覆盖
+    * 该目标人被完全漏掉
+    * 当前 mask 明显偏到错误区域，导致结果不可直接使用
+
+- grade 判定规则（必须按规则映射）：
+  - A：
+    * 没有 major issue
+    * 没有 medium issue
+    * 最多 2 个 minor issue
+    * 该目标人已被正确覆盖，主体完整，边界问题仅为轻微局部瑕疵
+
+  - B：
+    * 没有 major issue
+    * 最多 2 个 medium issue，或最多 4 个 minor issue
+    * 该目标人已被覆盖，且没有大部分缺失
+    * 不存在大块错误区域误入
+    * 问题只集中在局部细节，可通过少量 point / box refine 修好
+
+  - C：
+    * 存在 1 个 major issue；或
+    * 存在 3 个及以上 medium issue；或
+    * 主体大致正确，但已有明显漏分/多分，影响直接使用
+    * 需要明确的 point / box 纠正后才能达到可用
+
+  - D：
+    * 存在 2 个及以上 major issue；或
+    * 该目标人大部分缺失；或
+    * 该目标人被完全遗漏；或
+    * 当前 mask 主体明显错误，导致结果基本不可用
+
+第二部分： 单实例高精度纠错提示生成：
+- 只针对这个目标实例输出纠错提示
+- 不要提及其他实例的独立信息，不要输出多个实例
+- 对该实例，输出：
+  1) summary：一句话总结该目标人自身的主要问题
+  2) issues：可多选，类型仅限于：
+     - under_coverage
+     - over_coverage
+     - boundary_artifacts
+     - holes
+  3) 对每个 issue 输出用于“下一步 SAM3 精修”的空间提示（不是证据）：
+     - points：给出 (x,y) 坐标，并标注 positive/negative
+       * positive 点：必须落在“该目标人的实际区域中、但当前 mask 未覆盖”的中心位置，用于补全
+       * negative 点：必须落在“当前 mask 已覆盖、但不应属于该目标人”的区域中心，用于剔除
+       * 点要少而准，不要在同一小片区域重复给很多相近点
+     - boxes：给出用于局部 refine 的 box
+       * box 应尽量是 reference_bbox 的局部修正，或围绕 reference_bbox 邻近区域的紧致修正框
+       * 不要生成远离 reference_bbox 的 box
+       * 只有在 missed 或明显漂移时，才允许给出相对明显偏离 reference_bbox 的修正框
+
+【points / boxes 与锚框的一致性约束（必须严格遵守）】
+- 若 coverage_status 为 covered 或 partial：
+  * 所有 points 必须优先落在 reference_bbox 内部，或最多落在其向外扩张 15% 宽高的邻域内
+  * 所有 boxes 必须与 reference_bbox 有明显重叠，或是 reference_bbox 的局部修正框
+  * 不允许输出远离 reference_bbox 的 points 或 boxes
+- 若 coverage_status 为 missed：
+  * 必须至少提供 1 个 positive point 和 1 个紧致 box
+  * 这些提示仍应优先围绕真实目标人所在位置生成，并尽量与 reference_bbox 保持空间邻近
+  * 不允许把远处其他人当成 target_instance 的召回目标
+
+- 每个实例最多输出 5 个 points、3 个 boxes
+- 如果该目标人是 missed（完全漏检或大部分漏检），必须满足：
+  * 该实例至少包含 1 个 under_coverage issue
+  * 该 issue 至少提供 1 个 positive point
+  * 该 issue 至少提供 1 个紧致 box
+
+输出必须是严格 JSON，不要输出额外解释文字。
+坐标系：以我提供的 image_size 为准，左上(0,0)，右下(W-1,H-1)，整数坐标，必须在图像范围内。
+不要自行估算或推断 W 和 H，必须直接使用我提供的 image_size。
+
+输出 JSON Schema：
+{
+  "image_size": {"W": int, "H": int},
+  "grade": "A|B|C|D",
+  "grade_reasoning": {
+    "major_issue_count": int,
+    "medium_issue_count": int,
+    "minor_issue_count": int
+  },
+  "num_instances": 1,
+  "instances": [
+    {
+      "instance_id": int,
+      "role": "string",
+      "coverage_status": "covered|partial|missed",
+      "instance_bbox": {"x1": int, "y1": int, "x2": int, "y2": int},
+      "summary": "一句话总结该目标实例自身的主要问题",
+      "issues": [
+        {
+          "type": "under_coverage|over_coverage|boundary_artifacts|holes",
+          "severity": "minor|medium|major",
+          "evidence": "一句话描述该目标实例自身的问题现象",
+          "points": [
+            {"x": int, "y": int, "label": "positive|negative", "reason": "这作为 SAM3 纠错点将如何修正该目标实例的问题"}
+          ],
+          "boxes": [
+            {"x1": int, "y1": int, "x2": int, "y2": int, "reason": "这作为 SAM3 局部框提示将如何修正该目标实例的问题"}
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+额外约束（必须遵守）：
+- 本轮只允许输出 1 个 instance，并且必须与 target_instance 对应。
+- instance_id 和 role 必须与我提供的 target_instance 保持一致，不要改写成别的人。
+- reference_bbox 是锁定目标人的锚框；除非当前 mask 已严重漂移，否则不要把目标换到远处别的人身上。
+- instance_bbox 必须表示该目标实例可见区域的紧致包围框，而不是粗略框；但对 covered / partial 情况，应优先保持为 reference_bbox 的局部修正版，而不是自由重画一个远处新框。
+- 如果当前 mask 混入了其他人、背景或物体，这属于该目标实例的 over_coverage。
+- 如果当前 mask 漏掉了该目标人的任何应保留区域，这属于 under_coverage。
+- points 和 boxes 的语义都是“纠错提示”，必须可直接输入 SAM3 用于下一步修正，不是单纯证据点或说明点。
+- 如果你不确定某个问题是否存在，就不要编造；降低 severity 或不输出该 issue。
+开始执行。

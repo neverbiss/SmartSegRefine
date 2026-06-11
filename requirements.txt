@@ -1,0 +1,9 @@
+torch>=1.7
+torchvision>=0.8
+opencv-python
+numpy
+matplotlib
+tqdm
+Pillow
+requests
+openai

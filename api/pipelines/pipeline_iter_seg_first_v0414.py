@@ -1,0 +1,664 @@
+import json
+import os
+from typing import Any, Dict, List
+
+import numpy as np
+import torch
+from PIL import Image
+
+import pipeline_iter_v0409 as base
+from sam3 import build_sam3_image_model
+from sam3.model.sam3_image_processor import Sam3Processor
+
+
+def _box_xyxy_to_dict(box_xyxy: np.ndarray, image_w: int, image_h: int) -> Dict[str, int]:
+    x1 = int(np.clip(float(box_xyxy[0]), 0, image_w - 1))
+    y1 = int(np.clip(float(box_xyxy[1]), 0, image_h - 1))
+    x2 = int(np.clip(float(box_xyxy[2]), 0, image_w - 1))
+    y2 = int(np.clip(float(box_xyxy[3]), 0, image_h - 1))
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+
+def _auto_segment_instances_from_image(
+    image_path: str,
+    processor: Sam3Processor,
+    output_dir: str,
+    text_prompt: str = "person",
+    confidence_threshold: float = 0.5,
+    min_mask_area: int = 32,
+) -> Dict[str, Any]:
+    image = Image.open(image_path).convert("RGB")
+    image_np = np.array(image)
+    image_w, image_h = image.size
+
+    state = processor.set_image(image)
+    state = processor.set_confidence_threshold(confidence_threshold, state)
+    state = processor.set_text_prompt(text_prompt, state)
+
+    masks_t = state.get("masks", None)
+    boxes_t = state.get("boxes", None)
+    scores_t = state.get("scores", None)
+
+    if masks_t is None or boxes_t is None:
+        raise RuntimeError("Automatic first-stage segmentation did not return masks/boxes")
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    results = []
+    next_instance_id = 1
+    num_pred = int(masks_t.shape[0])
+
+    for idx in range(num_pred):
+        mask_t = masks_t[idx]
+        if mask_t.ndim == 3:
+            mask_t = mask_t[0]
+
+        mask_np = mask_t.detach().cpu().numpy().astype(bool)
+        mask_area = int(mask_np.sum())
+        if mask_area < int(min_mask_area):
+            continue
+
+        box_xyxy = boxes_t[idx].detach().cpu().numpy()
+        bbox_dict = _box_xyxy_to_dict(box_xyxy, image_w, image_h)
+
+        mask_u8 = (mask_np.astype(np.uint8) * 255)
+        instance_id = next_instance_id
+        next_instance_id += 1
+
+        mask_path = os.path.join(output_dir, f"instance_{instance_id:03d}_mask.png")
+        vis_path = os.path.join(output_dir, f"instance_{instance_id:03d}_vis.png")
+
+        Image.fromarray(mask_u8).save(mask_path)
+        base._save_visualization(
+            image=image_np,
+            mask=mask_u8,
+            point_coords=np.array([]),
+            point_labels=np.array([]),
+            box_coords=np.asarray([
+                bbox_dict["x1"],
+                bbox_dict["y1"],
+                bbox_dict["x2"],
+                bbox_dict["y2"],
+            ], dtype=np.float32),
+            vis_output_path=vis_path,
+        )
+
+        score = float(scores_t[idx].detach().cpu().item()) if scores_t is not None else float("nan")
+
+        results.append(
+            {
+                "instance_id": instance_id,
+                "role": f"person_{instance_id}",
+                "instance_bbox": bbox_dict,
+                "mask_path": mask_path,
+                "vis_path": vis_path,
+                "score": score,
+                "mask_area": mask_area,
+            }
+        )
+
+    summary_results = []
+    for item in results:
+        item_out = dict(item)
+        item_out.pop("mask_path", None)
+        item_out.pop("vis_path", None)
+        summary_results.append(item_out)
+
+    summary_path = os.path.join(output_dir, "instance_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump({"results": summary_results}, f, ensure_ascii=False, indent=2)
+
+    return {
+        "results": results,
+        "summary_path": summary_path,
+        "processed_instances": len(results),
+        "image_np": image_np,
+    }
+
+
+def _find_instance_strict(json_data: Dict[str, Any], instance_id: int) -> Dict[str, Any]:
+    instances = json_data.get("instances", [])
+    if not isinstance(instances, list):
+        return {}
+    for ins in instances:
+        try:
+            if int(ins.get("instance_id", -1)) == int(instance_id):
+                return ins
+        except (TypeError, ValueError):
+            continue
+    return {}
+
+
+def _run_single_instance_iteration_q1_init(
+    image_path: str,
+    prompt_iteration_path: str,
+    first_instance: Dict[str, Any],
+    mask1_path: str,
+    first_stage_json_path: str,
+    output_dir: str,
+    model,
+    processor,
+    api_url: str,
+    api_key: str,
+    api_model: str,
+    reasoning_effort: str,
+    api_max_retries: int,
+    mask_input_strength: float,
+) -> Dict[str, Any]:
+    instance_id = int(first_instance.get("instance_id", -1))
+    role = str(first_instance.get("role", f"instance_{instance_id}"))
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    image = Image.open(image_path).convert("RGB")
+    image_np = np.array(image)
+
+    # Q1 is read from first-stage merged-mask json, and best is initialized from mask1.
+    q1_counts = base._issue_counts_from_instance(first_instance)
+    q1 = base._score_from_counts(q1_counts)
+
+    best_mask_path = mask1_path
+    best_q = q1
+    best_tag = "mask1"
+
+    trace: List[Dict[str, Any]] = [
+        {
+            "stage": "json1",
+            "mask_path": mask1_path,
+            "json_path": first_stage_json_path,
+            "Q": q1,
+            "counts": q1_counts,
+            "source": "first_stage_merged_mask_eval",
+        }
+    ]
+
+    if q1 >= base.A_STOP_Q:
+        final_mask_out = os.path.join(output_dir, "final_mask.png")
+        final_mask_vis_out = os.path.join(output_dir, "final_mask_vis.png")
+        final_mask = np.array(Image.open(mask1_path).convert("L"))
+        Image.fromarray(final_mask).save(final_mask_out)
+        base._save_mask_overlay(image=image_np, mask=final_mask, vis_output_path=final_mask_vis_out)
+        return {
+            "instance_id": instance_id,
+            "role": role,
+            "Q1": q1,
+            "best_Q": best_q,
+            "best_from": best_tag,
+            "stopped_reason": "q1_reach_A_stop",
+            "final_mask_path": final_mask_out,
+            "final_mask_vis_path": final_mask_vis_out,
+            "trace": trace,
+        }
+
+    # Round2: from json1 prompts + mask1 -> mask2, eval -> json2
+    prompt1_instance = first_instance
+    cand2_mask = os.path.join(output_dir, "mask2_candidate.png")
+    cand2_vis = os.path.join(output_dir, "mask2_candidate_vis.png")
+    seg2 = base._segment_candidate_mask(
+        image=image,
+        image_np=image_np,
+        processor=processor,
+        model=model,
+        prompt_instance=prompt1_instance,
+        fallback_instance=first_instance,
+        base_mask_path=best_mask_path,
+        output_mask_path=cand2_mask,
+        output_vis_path=cand2_vis,
+        mask_input_strength=mask_input_strength,
+    )
+
+    json2_path = os.path.join(output_dir, "json2_eval_mask2.json")
+    api2 = base._call_iteration_api(
+        prompt_path=prompt_iteration_path,
+        image_path=image_path,
+        mask_path=cand2_mask,
+        target_instance_id=instance_id,
+        target_role=role,
+        output_json_path=json2_path,
+        api_url=api_url,
+        api_key=api_key,
+        model=api_model,
+        reasoning_effort=reasoning_effort,
+        max_retries=api_max_retries,
+    )
+    json2 = api2["json"]
+    q2, q2_counts = base._score_from_single_json(json2, instance_id)
+    trace.append(
+        {
+            "stage": "json2",
+            "mask_path": cand2_mask,
+            "json_path": json2_path,
+            "Q": q2,
+            "counts": q2_counts,
+            "api_attempt": api2["api_attempt"],
+            "seg_score": seg2["score"],
+        }
+    )
+
+    best_json = json2
+
+    if q2 >= base.A_STOP_Q:
+        best_mask_path = cand2_mask
+        best_json = json2
+        best_q = q2
+        best_tag = "mask2"
+        final_mask_out = os.path.join(output_dir, "final_mask.png")
+        final_mask_vis_out = os.path.join(output_dir, "final_mask_vis.png")
+        final_mask = np.array(Image.open(best_mask_path).convert("L"))
+        Image.fromarray(final_mask).save(final_mask_out)
+        base._save_mask_overlay(image=image_np, mask=final_mask, vis_output_path=final_mask_vis_out)
+        return {
+            "instance_id": instance_id,
+            "role": role,
+            "Q1": q1,
+            "Q2": q2,
+            "best_Q": best_q,
+            "best_from": best_tag,
+            "stopped_reason": "q2_reach_A_accept_mask2_stop",
+            "final_mask_path": final_mask_out,
+            "final_mask_vis_path": final_mask_vis_out,
+            "trace": trace,
+        }
+
+    if q2 >= best_q:
+        best_mask_path = cand2_mask
+        best_json = json2
+        best_q = q2
+        best_tag = "mask2"
+    else:
+        final_mask_out = os.path.join(output_dir, "final_mask.png")
+        final_mask_vis_out = os.path.join(output_dir, "final_mask_vis.png")
+        final_mask = np.array(Image.open(best_mask_path).convert("L"))
+        Image.fromarray(final_mask).save(final_mask_out)
+        base._save_mask_overlay(image=image_np, mask=final_mask, vis_output_path=final_mask_vis_out)
+        return {
+            "instance_id": instance_id,
+            "role": role,
+            "Q1": q1,
+            "Q2": q2,
+            "best_Q": best_q,
+            "best_from": best_tag,
+            "stopped_reason": "q2_lower_than_best_stop",
+            "final_mask_path": final_mask_out,
+            "final_mask_vis_path": final_mask_vis_out,
+            "trace": trace,
+        }
+
+    # Round3: only if round2 accepted
+    prompt2_instance = base._find_instance(best_json, instance_id)
+    cand3_mask = os.path.join(output_dir, "mask3_candidate.png")
+    cand3_vis = os.path.join(output_dir, "mask3_candidate_vis.png")
+    seg3 = base._segment_candidate_mask(
+        image=image,
+        image_np=image_np,
+        processor=processor,
+        model=model,
+        prompt_instance=prompt2_instance,
+        fallback_instance=first_instance,
+        base_mask_path=best_mask_path,
+        output_mask_path=cand3_mask,
+        output_vis_path=cand3_vis,
+        mask_input_strength=mask_input_strength,
+    )
+
+    json3_path = os.path.join(output_dir, "json3_eval_mask3.json")
+    api3 = base._call_iteration_api(
+        prompt_path=prompt_iteration_path,
+        image_path=image_path,
+        mask_path=cand3_mask,
+        target_instance_id=instance_id,
+        target_role=role,
+        output_json_path=json3_path,
+        api_url=api_url,
+        api_key=api_key,
+        model=api_model,
+        reasoning_effort=reasoning_effort,
+        max_retries=api_max_retries,
+    )
+    json3 = api3["json"]
+    q3, q3_counts = base._score_from_single_json(json3, instance_id)
+    trace.append(
+        {
+            "stage": "json3",
+            "mask_path": cand3_mask,
+            "json_path": json3_path,
+            "Q": q3,
+            "counts": q3_counts,
+            "api_attempt": api3["api_attempt"],
+            "seg_score": seg3["score"],
+        }
+    )
+
+    if q3 >= base.A_STOP_Q or q3 >= best_q:
+        best_mask_path = cand3_mask
+        best_q = q3
+        best_tag = "mask3"
+
+    final_mask_out = os.path.join(output_dir, "final_mask.png")
+    final_mask_vis_out = os.path.join(output_dir, "final_mask_vis.png")
+    final_mask = np.array(Image.open(best_mask_path).convert("L"))
+    Image.fromarray(final_mask).save(final_mask_out)
+    base._save_mask_overlay(image=image_np, mask=final_mask, vis_output_path=final_mask_vis_out)
+    return {
+        "instance_id": instance_id,
+        "role": role,
+        "Q1": q1,
+        "Q2": q2,
+        "Q3": q3,
+        "best_Q": best_q,
+        "best_from": best_tag,
+        "stopped_reason": "round3_complete_stop",
+        "final_mask_path": final_mask_out,
+        "final_mask_vis_path": final_mask_vis_out,
+        "trace": trace,
+    }
+
+
+def run_pipeline_single_image_auto_first_seg(
+    image_path: str,
+    prompt_first_stage_path: str,
+    prompt_iteration_path: str,
+    ckpt_path: str,
+    output_root: str,
+    api_url: str,
+    api_key: str,
+    api_model: str = "gpt-5.4",
+    reasoning_effort: str = "high",
+    api_max_retries: int = 2,
+    mask_input_strength: float = 10.0,
+    text_prompt: str = "person",
+    confidence_threshold: float = 0.5,
+    min_mask_area: int = 32,
+    case_id_override: str = "",
+    device: str = None,
+) -> Dict[str, Any]:
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    if not os.path.exists(image_path):
+        raise FileNotFoundError(f"Image not found: {image_path}")
+    if not os.path.exists(prompt_first_stage_path):
+        raise FileNotFoundError(f"Prompt not found: {prompt_first_stage_path}")
+    if not os.path.exists(prompt_iteration_path):
+        raise FileNotFoundError(f"Prompt not found: {prompt_iteration_path}")
+    if not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+
+    sam_model = build_sam3_image_model(
+        checkpoint_path=ckpt_path,
+        enable_inst_interactivity=True,
+        device=device,
+    )
+    sam_model.eval()
+    processor = Sam3Processor(sam_model, device=device)
+
+    case_id = case_id_override.strip() if str(case_id_override).strip() else os.path.splitext(os.path.basename(image_path))[0]
+    case_output = os.path.join(output_root, case_id)
+    os.makedirs(case_output, exist_ok=True)
+
+    print(f"=== Case {case_id}: auto first-stage instance segmentation from image ===")
+    first_stage_dir = os.path.join(case_output, "first_stage")
+    first_stage_instance_dir = os.path.join(first_stage_dir, "instance_results")
+    first_seg = _auto_segment_instances_from_image(
+        image_path=image_path,
+        processor=processor,
+        output_dir=first_stage_instance_dir,
+        text_prompt=text_prompt,
+        confidence_threshold=confidence_threshold,
+        min_mask_area=min_mask_area,
+    )
+
+    if first_seg["processed_instances"] == 0:
+        raise RuntimeError("No instances found in automatic first-stage segmentation")
+
+    first_stage_mask_paths = [str(item["mask_path"]) for item in first_seg["results"]]
+    first_stage_merged_mask_path = os.path.join(first_stage_dir, "first_stage_merged_mask.png")
+    base._merge_masks(first_stage_mask_paths, first_stage_merged_mask_path)
+    first_stage_merged_mask_vis_path = os.path.join(first_stage_dir, "first_stage_merged_mask_vis.png")
+    base._save_mask_overlay(
+        image=np.array(Image.open(image_path).convert("RGB")),
+        mask=np.array(Image.open(first_stage_merged_mask_path).convert("L")),
+        vis_output_path=first_stage_merged_mask_vis_path,
+    )
+
+    first_stage_json_path = os.path.join(first_stage_dir, f"prompt_{case_id}.json")
+    first_api = base._call_first_stage_api(
+        prompt_path=prompt_first_stage_path,
+        image_path=image_path,
+        mask_path=first_stage_merged_mask_path,
+        output_json_path=first_stage_json_path,
+        api_url=api_url,
+        api_key=api_key,
+        model=api_model,
+        reasoning_effort=reasoning_effort,
+        max_retries=api_max_retries,
+    )
+    first_json = first_api["json"]
+
+    final_instance_masks: List[str] = []
+    per_instance_results = []
+
+    print(f"=== Case {case_id}: iterative single-instance refine ===")
+    for item in first_seg["results"]:
+        instance_id = int(item["instance_id"])
+        role = str(item["role"])
+        mask1_path = str(item["mask_path"])
+        first_instance_json = _find_instance_strict(first_json, instance_id)
+        first_instance = {
+            "instance_id": instance_id,
+            "role": str(first_instance_json.get("role", role)),
+            "instance_bbox": first_instance_json.get("instance_bbox", item["instance_bbox"]),
+            "issues": first_instance_json.get("issues", []),
+            "center_points": first_instance_json.get("center_points", []),
+        }
+
+        instance_out = os.path.join(case_output, f"instance_{instance_id:03d}")
+        result = _run_single_instance_iteration_q1_init(
+            image_path=image_path,
+            prompt_iteration_path=prompt_iteration_path,
+            first_instance=first_instance,
+            mask1_path=mask1_path,
+            first_stage_json_path=first_stage_json_path,
+            output_dir=instance_out,
+            model=sam_model,
+            processor=processor,
+            api_url=api_url,
+            api_key=api_key,
+            api_model=api_model,
+            reasoning_effort=reasoning_effort,
+            api_max_retries=api_max_retries,
+            mask_input_strength=mask_input_strength,
+        )
+        final_instance_masks.append(result["final_mask_path"])
+        per_instance_results.append(result)
+        print(
+            f"Instance {instance_id} done: best_Q={result['best_Q']:.2f}, "
+            f"best_from={result['best_from']}, reason={result['stopped_reason']}"
+        )
+
+    merged_mask_path = os.path.join(case_output, "final_merged_mask.png")
+    base._merge_masks(final_instance_masks, merged_mask_path)
+
+    image_np = np.array(Image.open(image_path).convert("RGB"))
+    merged_mask_vis_path = os.path.join(case_output, "final_merged_mask_vis.png")
+    merged_mask_np = np.array(Image.open(merged_mask_path).convert("L"))
+    base._save_mask_overlay(image=image_np, mask=merged_mask_np, vis_output_path=merged_mask_vis_path)
+
+    case_summary_path = os.path.join(case_output, "case_iteration_summary.json")
+    with open(case_summary_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "case_id": case_id,
+                "image_path": image_path,
+                "first_stage_summary_path": first_seg["summary_path"],
+                "first_stage_json_path": first_stage_json_path,
+                "first_stage_api_attempt": first_api["api_attempt"],
+                "first_stage_merged_mask_path": first_stage_merged_mask_path,
+                "first_stage_merged_mask_vis_path": first_stage_merged_mask_vis_path,
+                "first_stage_processed_instances": first_seg["processed_instances"],
+                "num_instances": len(per_instance_results),
+                "merged_mask_path": merged_mask_path,
+                "merged_mask_vis_path": merged_mask_vis_path,
+                "instances": per_instance_results,
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    os.makedirs(output_root, exist_ok=True)
+    final_summary_path = os.path.join(output_root, "iteration_pipeline_summary.json")
+    with open(final_summary_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "image_path": image_path,
+                "prompt_first_stage_path": prompt_first_stage_path,
+                "prompt_iteration_path": prompt_iteration_path,
+                "output_root": output_root,
+                "case_id": case_id,
+                "summary_path": case_summary_path,
+                "num_instances": len(per_instance_results),
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    return {
+        "summary_path": final_summary_path,
+        "case_summary_path": case_summary_path,
+        "num_instances": len(per_instance_results),
+        "device": device,
+    }
+
+
+def _resolve_single_case_image(
+    pictures_root: str,
+    single_case_id: str = "",
+    image_filename: str = "1_original.jpg",
+) -> Dict[str, str]:
+    if not os.path.isdir(pictures_root):
+        raise FileNotFoundError(f"Pictures root not found: {pictures_root}")
+
+    all_case_dirs = [
+        os.path.join(pictures_root, d)
+        for d in sorted(os.listdir(pictures_root))
+        if os.path.isdir(os.path.join(pictures_root, d))
+    ]
+    if not all_case_dirs:
+        raise RuntimeError(f"No case directories found under pictures_root: {pictures_root}")
+
+    if single_case_id:
+        case_dir = os.path.join(pictures_root, single_case_id)
+        if not os.path.isdir(case_dir):
+            raise FileNotFoundError(f"single_case_id not found under pictures_root: {single_case_id}")
+        case_id = single_case_id
+    else:
+        case_dir = all_case_dirs[0]
+        case_id = os.path.basename(case_dir)
+
+    image_path = os.path.join(case_dir, image_filename)
+    if not os.path.exists(image_path):
+        raise FileNotFoundError(f"Image not found: {image_path}")
+
+    return {"case_id": case_id, "image_path": image_path}
+
+
+def run_pipeline_single_case_auto_first_seg(
+    pictures_root: str,
+    single_case_id: str,
+    prompt_first_stage_path: str,
+    prompt_iteration_path: str,
+    ckpt_path: str,
+    output_root: str,
+    api_url: str,
+    api_key: str,
+    api_model: str = "gpt-5.4",
+    reasoning_effort: str = "high",
+    api_max_retries: int = 2,
+    mask_input_strength: float = 10.0,
+    text_prompt: str = "person",
+    confidence_threshold: float = 0.5,
+    min_mask_area: int = 32,
+    image_filename: str = "1_original.jpg",
+    device: str = None,
+) -> Dict[str, Any]:
+    resolved = _resolve_single_case_image(
+        pictures_root=pictures_root,
+        single_case_id=single_case_id,
+        image_filename=image_filename,
+    )
+    print(f"Single-case mode: case_id={resolved['case_id']}, image={resolved['image_path']}")
+    return run_pipeline_single_image_auto_first_seg(
+        image_path=resolved["image_path"],
+        prompt_first_stage_path=prompt_first_stage_path,
+        prompt_iteration_path=prompt_iteration_path,
+        ckpt_path=ckpt_path,
+        output_root=output_root,
+        api_url=api_url,
+        api_key=api_key,
+        api_model=api_model,
+        reasoning_effort=reasoning_effort,
+        api_max_retries=api_max_retries,
+        mask_input_strength=mask_input_strength,
+        text_prompt=text_prompt,
+        confidence_threshold=confidence_threshold,
+        min_mask_area=min_mask_area,
+        case_id_override=resolved["case_id"],
+        device=device,
+    )
+
+
+def main():
+    # ====== Fill your inputs here ======
+    pictures_root = "/mnt/sam3_interactive_refine/pictures"
+    # Leave empty to process the first case in sorted order.
+    single_case_id = "00041fde9149efdd"
+
+    prompt_first_stage_path = "/mnt/sam3_interactive_refine/prompts/prompt-v9.txt"
+    prompt_iteration_path = "/mnt/sam3_interactive_refine/prompts/prompt-iteration.txt"
+    ckpt_path = "/mnt/sam3/sam3.pt"
+    output_root = "/mnt/sam3_interactive_refine/output_iter/pipeline_iter_seg_first_v0414"
+
+    api_url = "https://www.dmxapi.cn/v1/responses"
+    api_key = "sk-Ftcopr7reigvVLbXOIiWuvIACHOIhdPOpO43XvEyeAb6aw2s"
+    api_model = "gpt-5.4"
+    reasoning_effort = "high"
+    api_max_retries = 2
+
+    # auto first-stage instance segmentation params
+    text_prompt = "person"
+    confidence_threshold = 0.5
+    min_mask_area = 32
+
+    mask_input_strength = 10.0
+    device = None  # None / "cpu" / "cuda"
+    # ================================
+
+    result = run_pipeline_single_case_auto_first_seg(
+        pictures_root=pictures_root,
+        single_case_id=single_case_id,
+        prompt_first_stage_path=prompt_first_stage_path,
+        prompt_iteration_path=prompt_iteration_path,
+        ckpt_path=ckpt_path,
+        output_root=output_root,
+        api_url=api_url,
+        api_key=api_key,
+        api_model=api_model,
+        reasoning_effort=reasoning_effort,
+        api_max_retries=api_max_retries,
+        mask_input_strength=mask_input_strength,
+        text_prompt=text_prompt,
+        confidence_threshold=confidence_threshold,
+        min_mask_area=min_mask_area,
+        device=device,
+    )
+    print(result)
+
+
+if __name__ == "__main__":
+    main()
