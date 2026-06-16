@@ -146,7 +146,7 @@ def main() -> None:
     mask_path = "/mnt/sam3_interactive_refine/pictures/6ff396f920264f1198fcde41f892775a5b3d47c241dee2cc9483d13b6f5d0b6d/2_mask_sam3.png"
     output_json_path = "/mnt/sam3_interactive_refine/output/prompt_gpt.json"
     base_url = "https://openrouter.ai/api/v1"
-    api_key = "OS.ENVIRON_GET_OPENROUTER_API_KEY_PLACEHOLDER"
+    api_key = os.environ.get("OPENROUTER_API_KEY", "")
     #model = "qwen/qwen3.6-plus:free"
     model = "openai/gpt-5.4"
     reasoning_enabled = True
